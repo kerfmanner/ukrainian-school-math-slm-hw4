@@ -207,7 +207,7 @@ def _interpret(completed: subprocess.CompletedProcess[bytes]) -> ToolExecutionRe
     except json.JSONDecodeError:
         return ToolExecutionResult(ExecutionStatus.ERROR, None, error="sandbox produced malformed output")
     if not payload.get("ok"):
-        return ToolExecutionResult(ExecutionStatus.ERROR, None, error=str(payload.get("error"))[:MAX_ERROR_CHARS])
+        return ToolExecutionResult(ExecutionStatus.ERROR, None, error=str(payload.get("error"))[-MAX_ERROR_CHARS:])
     raw_output = payload.get("answer") or _last_non_empty_line(str(payload.get("stdout", "")))
     if raw_output is None:
         return ToolExecutionResult(ExecutionStatus.NO_OUTPUT, None)

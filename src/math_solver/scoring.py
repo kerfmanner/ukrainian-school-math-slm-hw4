@@ -206,10 +206,14 @@ def _sample_answer(completion: str, tool_result: ToolExecutionResult | None, opt
 
 
 def _aggregate(record: RunRecord, samples: Sequence[SampleAnswer]) -> ScoredProblem:
-    vote = vote_on_extractions([ExtractionResult(sample.answer, _vote_method(sample.method)) for sample in samples])
-    supporters = [
-        index for index, sample in enumerate(samples) if vote.answer is not None and sample.answer == vote.answer
-    ]
+    eligible = _eligible_indices(samples)
+    vote = vote_on_extractions(
+        [
+            ExtractionResult(sample.answer if index in eligible else None, _vote_method(sample.method))
+            for index, sample in enumerate(samples)
+        ]
+    )
+    supporters = [index for index in eligible if vote.answer is not None and samples[index].answer == vote.answer]
     method = (
         min((samples[index].method for index in supporters), key=METHOD_PRIORITY.index)
         if supporters
@@ -224,6 +228,11 @@ def _aggregate(record: RunRecord, samples: Sequence[SampleAnswer]) -> ScoredProb
         samples=tuple(samples),
         completion=record.completions[chosen],
     )
+
+
+def _eligible_indices(samples: Sequence[SampleAnswer]) -> list[int]:
+    sandbox_answers = [index for index, sample in enumerate(samples) if sample.method == TOOL_METHOD]
+    return sandbox_answers or list(range(len(samples)))
 
 
 def _vote_method(method: str) -> ExtractionMethod:

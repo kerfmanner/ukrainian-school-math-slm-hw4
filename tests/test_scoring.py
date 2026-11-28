@@ -168,7 +168,7 @@ def test_majority_vote_over_samples(mini_project: MiniProject, tmp_path: Path) -
     assert all(problem.vote.distribution[1] == ("999", 1) for problem in scored)
 
 
-def test_tool_votes_combine_with_text_answers(mini_project: MiniProject, tmp_path: Path) -> None:
+def test_tool_votes_ignore_failed_sandbox_samples(mini_project: MiniProject, tmp_path: Path) -> None:
     def responder(prompt: str, index: int) -> str:
         gold = _gold(mini_project, prompt)
         if index == 0:
@@ -177,9 +177,67 @@ def test_tool_votes_combine_with_text_answers(mini_project: MiniProject, tmp_pat
 
     records = _generate(mini_project, tmp_path, responder, prompt="tool_use_python", sampling=SAMPLED)
     scored = score_records(records, _options(mini_project, use_tool=True))
-    assert all(problem.vote.votes == 2 and problem.method == TOOL_METHOD for problem in scored)
+    references = _references(mini_project)
+    assert all(problem.vote.votes == 1 and problem.vote.num_samples == 3 for problem in scored)
+    assert all(problem.method == TOOL_METHOD for problem in scored)
+    assert all(problem.vote.distribution == ((references[problem.id].answer, 1),) for problem in scored)
     statuses = [[sample.tool_status for sample in problem.samples] for problem in scored]
     assert all(found == ["ok", "rejected", "no_code"] for found in statuses)
+
+
+def test_sandbox_answer_beats_text_majority_of_failed_samples(mini_project: MiniProject, tmp_path: Path) -> None:
+    def responder(prompt: str, index: int) -> str:
+        gold = _gold(mini_project, prompt)
+        if index == 2:
+            return f"```python\nanswer = {gold} + 0\n```\nВідповідь: 999"
+        return "```python\nanswer = 1 / 0\n```\nВідповідь: 999"
+
+    records = _generate(mini_project, tmp_path, responder, prompt="tool_use_python", sampling=SAMPLED)
+    scored = score_records(records, _options(mini_project, use_tool=True))
+    references = _references(mini_project)
+    assert evaluate_scored(scored, references).accuracy == 1.0
+    assert all(problem.method == TOOL_METHOD for problem in scored)
+    assert all(problem.completion == record.completions[2] for problem, record in zip(scored, records))
+
+
+def test_text_votes_are_used_when_no_sandbox_output_is_valid(mini_project: MiniProject, tmp_path: Path) -> None:
+    def responder(prompt: str, index: int) -> str:
+        gold = _gold(mini_project, prompt)
+        answer = 999 if index == 0 else gold
+        return f"```python\nanswer = 1 / 0\n```\nВідповідь: {answer}"
+
+    records = _generate(mini_project, tmp_path, responder, prompt="tool_use_python", sampling=SAMPLED)
+    scored = score_records(records, _options(mini_project, use_tool=True))
+    assert evaluate_scored(scored, _references(mini_project)).accuracy == 1.0
+    assert all(problem.vote.votes == 2 and problem.method == "marker" for problem in scored)
+
+
+@pytest.mark.parametrize(("first", "second"), [("11", "22"), ("22", "11")])
+def test_tied_sandbox_votes_break_by_first_sample(
+    mini_project: MiniProject, tmp_path: Path, first: str, second: str
+) -> None:
+    order = {0: first, 1: second, 2: "Без коду."}
+
+    def responder(prompt: str, index: int) -> str:
+        value = order[index]
+        return value if index == 2 else f"```python\nanswer = {value}\n```\nВідповідь: {value}"
+
+    records = _generate(mini_project, tmp_path, responder, prompt="tool_use_python", sampling=SAMPLED)
+    for _ in range(2):
+        scored = score_records(records, _options(mini_project, use_tool=True))
+        assert all(problem.prediction == first and problem.vote.votes == 1 for problem in scored)
+        assert all(problem.vote.distribution == ((first, 1), (second, 1)) for problem in scored)
+
+
+def test_sandbox_outputs_are_normalized_before_voting(mini_project: MiniProject, tmp_path: Path) -> None:
+    codes = {0: "answer = Fraction(138, 10)", 1: "answer = Fraction(69, 5)", 2: "answer = 13.8"}
+
+    def responder(prompt: str, index: int) -> str:
+        return f"```python\n{codes[index]}\n```"
+
+    records = _generate(mini_project, tmp_path, responder, prompt="tool_use_python", sampling=SAMPLED)
+    scored = score_records(records, _options(mini_project, use_tool=True))
+    assert all(problem.vote.distribution == (("69/5", 2), ("13.8", 1)) for problem in scored)
 
 
 def test_validate_run_rejects_mixed_runs(mini_project: MiniProject, tmp_path: Path) -> None:

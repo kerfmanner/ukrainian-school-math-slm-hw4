@@ -30,6 +30,7 @@ from math_solver.scoring import (
 )
 from math_solver.split import SplitError
 from math_solver.submission import ID_COLUMN, SubmissionError, build_submission, save_submission
+from math_solver.tool_retry import first_attempt_records
 
 DEFAULT_CONFIG_PATH = Path("configs/base.yaml")
 VALIDATOR_PATH = Path(__file__).with_name("validate_submission.py")
@@ -37,6 +38,7 @@ REPORTS_SUBDIR = "reports"
 SUBMISSIONS_SUBDIR = "submissions"
 ERRORS_SUFFIX = "__errors.jsonl"
 METRICS_SUFFIX = "__metrics.json"
+FIRST_ATTEMPT_SUFFIX = "__first_attempt"
 
 logger = logging.getLogger("score_run")
 
@@ -48,6 +50,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--report-dir", type=Path, default=None)
     parser.add_argument("--submission", type=Path, default=None)
     parser.add_argument("--tool-text-fallback", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--first-attempt",
+        action="store_true",
+        help="Score a --retry-on-sandbox-error run as if no retries happened (restores each first completion)",
+    )
     parser.add_argument("--allow-partial", action="store_true")
     parser.add_argument("--allow-mock", action="store_true")
     parser.add_argument("--log-level", default="INFO")
@@ -59,6 +66,7 @@ def score_val(
     args: argparse.Namespace,
     scored: list[ScoredProblem],
     records: list[RunRecord],
+    run_name: str,
 ) -> int:
     references = load_val_references(config.paths.train_csv, config.paths.split_file)
     report = evaluate_scored(scored, references)
@@ -75,13 +83,13 @@ def score_val(
     if report.per_method is not None:
         logger.info("per-method accuracy:\n%s", report.per_method.to_string(index=False, float_format="%.3f"))
     report_dir = args.report_dir or config.paths.outputs_dir / REPORTS_SUBDIR
-    errors_path = report_dir / f"{args.run.stem}{ERRORS_SUFFIX}"
-    metrics_path = report_dir / f"{args.run.stem}{METRICS_SUFFIX}"
+    errors_path = report_dir / f"{run_name}{ERRORS_SUFFIX}"
+    metrics_path = report_dir / f"{run_name}{METRICS_SUFFIX}"
     errors = mispredicted_rows(scored, references)
     write_jsonl(errors_path, errors)
     payload = metrics_payload(
         report,
-        run_name=args.run.stem,
+        run_name=run_name,
         val_rows=len(references),
         health=summarize_health(record.health_checks() for record in records),
         tool_statuses=tool_status_counts(scored),
@@ -97,6 +105,7 @@ def score_test(
     args: argparse.Namespace,
     scored: list[ScoredProblem],
     records: list[RunRecord],
+    run_name: str,
 ) -> int:
     params = records[0].generation_params
     if params.get("backend") == MOCK_BACKEND and not args.allow_mock:
@@ -109,7 +118,7 @@ def score_test(
     if missing and not args.allow_partial:
         raise SubmissionError(f"Run is missing {len(missing)} test ids; finish the run or pass --allow-partial")
     submission = build_submission(sample, predictions, config.submission.fallback_answer)
-    path = args.submission or config.paths.outputs_dir / SUBMISSIONS_SUBDIR / f"{args.run.stem}.csv"
+    path = args.submission or config.paths.outputs_dir / SUBMISSIONS_SUBDIR / f"{run_name}.csv"
     save_submission(submission, sample, path, config.submission.expected_rows)
     completed = subprocess.run(
         [sys.executable, str(VALIDATOR_PATH), "--submission", str(path), "--config", str(args.config)],
@@ -120,6 +129,12 @@ def score_test(
 
 def run(config: ProjectConfig, args: argparse.Namespace) -> int:
     records = load_run_file(args.run)
+    run_name = args.run.stem
+    if args.first_attempt:
+        restored = sum(retry is not None for record in records for retry in (record.tool_retries or ()))
+        records = first_attempt_records(records)
+        run_name = f"{run_name}{FIRST_ATTEMPT_SUFFIX}"
+        logger.info("first-attempt scoring: restored %d retried samples to their first completion", restored)
     template = load_prompt(config.prompts.directory, records[0].prompt_name)
     options = scoring_options(config, template, tool_text_fallback=args.tool_text_fallback)
     split = records[0].split
@@ -136,9 +151,9 @@ def run(config: ProjectConfig, args: argparse.Namespace) -> int:
     if options.use_tool:
         logger.info("tool statuses: %s", tool_status_counts(scored))
     if split == VAL_SPLIT:
-        return score_val(config, args, scored, records)
+        return score_val(config, args, scored, records, run_name)
     if split == TEST_SPLIT:
-        return score_test(config, args, scored, records)
+        return score_test(config, args, scored, records, run_name)
     raise RunRecordError(f"Unknown split '{split}' in run file")
 
 

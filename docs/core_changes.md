@@ -67,3 +67,37 @@
 - `prompts/few_shot_direct.yaml`: chat layout, assistant turn `Відповідь: {{answer}}`, `max_new_tokens: 64`.
 - `prompts/few_shot_cot.yaml`: chat layout, assistant turn `{{solution}}\nВідповідь: {{answer}}`, with no token cap.
 - The examples themselves are unchanged (same pool, seed and selection), so the rerun changes only the layout and the token cap.
+
+## Tool use: pre-loaded sandbox names, single-turn prompt, sandbox-error retry, vote fix (2026-11-28)
+
+**Problem.**
+- In `gemma3_4b_it__tool_use_python__val__full`, 14 of 20 sandbox failures were `NameError: name 'math' is not defined`. The prompt said to use `math` functions but also "no imports", so the model called `math.gcd(...)` without importing it.
+- The prompt told the model "you will receive the execution result", but the run is single-turn. The model never sees the result and guesses its own `Відповідь:` line.
+- D-MUL10 gold answers write integer ÷ 10ⁿ as a reduced fraction (`287 : 10 → 287/10`, `626 : 1000 → 313/500`; 4/4 such rows in the train-only part of the split). Every model answered with decimals, which cost 4 val rows in every run.
+- With `num_samples > 1`, a failed sandbox sample still voted with the answer from its `Відповідь:` text. Two failed samples could outvote one valid sandbox answer, and the completion shown for a `tool` prediction could come from a failed sample.
+
+**Changes.**
+- Sandbox (`src/math_solver/sandbox_runner.py`):
+  - `math`, `Fraction`, `Decimal` and `ROUND_HALF_UP` are pre-loaded into the execution globals, but only when their module is in `sandbox.allowed_modules`. `math` is the same restricted namespace that `import math` returns. Static checks and the builtins whitelist are unchanged.
+  - Errors carry a short traceback limited to the model's own code (at most 3 frames, with source lines). `tool_use.py` keeps the tail of long errors so the exception line is never cut. The code filename shown is `<code>`.
+- `prompts/tool_use_python.yaml`:
+  - States that `math`, `Fraction` and `Decimal` are pre-loaded.
+  - Adds the D-MUL10 rule (write integer ÷ 10/100/1000 as `Fraction(287, 10)`; excludes quotient, remainder and whole-part questions; use plain division when the dividend is a decimal).
+  - Replaces the "you will receive the result" line with a plain answer-marker instruction.
+  - Adds `tool_use.error_message` (must contain `{{error}}`).
+  - The other prompts are unchanged, so their val logs stay reproducible. `tool_use.result_message` is still unused and was left as-is.
+- `scripts/run_inference.py --retry-on-sandbox-error` (default off; logic in `src/math_solver/tool_retry.py`):
+  - Retries each sample at most once when its sandbox status is `error`, `rejected` (syntax error or blocked import) or `no_output`. `timeout` and `no_code` are not retried.
+  - The retry conversation is: original messages, then the first completion as an assistant turn, then `error_message` with the traceback, rejection reason or a no-output note. Retries are generated in batches of at most `batch_size`, with seeds derived from the batch seed.
+  - The run JSONL keeps the final text in `completions`, so scoring and reports work unchanged. A per-sample `tool_retries` field (`null`, or `{first_status, error, feedback, first_completion, first_stats, retry_status}`) records the retry. `generation_params` gains `max_tool_retries` and `tool_retry_on`, and both are part of the resume check. Runs without the flag write exactly the old record format.
+  - Only `tool_use` prompts with an `error_message` accept the flag. Anything else exits with a config error.
+- `scripts/score_run.py --first-attempt`: restores every retried sample to its first completion and scores the run as if no retries had happened. Reports are written as `<run>__first_attempt__{errors.jsonl,metrics.json}`. Greedy first attempts are generated in the same batches as in a run without the flag, so one `--retry-on-sandbox-error` run gives both scores. The flag refuses run files without `tool_retries`.
+- Voting (`src/math_solver/scoring.py`): when at least one sample has a valid sandbox answer, only sandbox answers vote. Text answers from failed samples are ignored but still count in `num_samples`, so agreement stays relative to all samples. Without any valid sandbox answer, the text answers vote as before. Ties still break deterministically by vote count, then marker/boxed extraction, then the earliest sample. The completion shown always comes from a sample that supports the winning answer. Single-sample scores are unchanged.
+
+**Verification.**
+- Tests:
+  - `tests/test_tool_use.py`: pre-loaded names without imports, following `allowed_modules`, restricted `math`, dunder access still rejected, traceback content, long-traceback tail.
+  - `tests/test_prompts.py`: `error_message` rendering and validation, prompt wording.
+  - `tests/test_tool_retry.py`: runtime-error, `SyntaxError`, blocked-import and `no_output` retries; timeout not retried; per-sample retries within batch size; resume check; first-attempt restore equal to a run without the flag (both the helper and `score_run.py --first-attempt`); CLI flag checks.
+  - `tests/test_scoring.py`: failed samples ignored, sandbox answer beats a text majority, text fallback when no sandbox answer is valid, deterministic tie by first sample, normalization before voting.
+- Re-scoring all existing run files changes only `gemma3_4b_it__tool_use_python__val__full`: 272 → 274 correct (88.9% → 89.5%). That change comes from the pre-loaded names, since sandbox errors drop from 15 to 1. All other runs score exactly as before.

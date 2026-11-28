@@ -154,6 +154,75 @@ def test_failed_or_empty_runs_have_no_answer(code: str, status: ExecutionStatus)
     assert result.answer is None
 
 
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("answer = math.gcd(84, 126)", "42"),
+        ("answer = math.lcm(15, 10)", "30"),
+        ("answer = Fraction(287, 10)", "287/10"),
+        ("answer = Fraction(626, 1000)", "313/500"),
+        ("answer = Fraction(500, 100)", "5"),
+        ("answer = Decimal('466.1') / 100", "4.661"),
+        ("answer = Decimal('2.5').quantize(Decimal('1'), rounding=ROUND_HALF_UP)", "3"),
+        ("answer = Decimal('6755').quantize(Decimal('1E1'), rounding=ROUND_HALF_UP)", "6760"),
+        ("import math\nanswer = math.gcd(15, 10)", "5"),
+        ("from fractions import Fraction\nanswer = Fraction(53, 1000)", "53/1000"),
+    ],
+)
+def test_preloaded_names_work_without_imports(code: str, expected: str) -> None:
+    result = run_python(code, SETTINGS)
+    assert result.status is ExecutionStatus.OK, result.error
+    assert result.answer == expected
+
+
+def test_preloaded_math_is_the_restricted_namespace() -> None:
+    result = run_python("answer = math.sys", SETTINGS)
+    assert result.status is ExecutionStatus.ERROR
+    assert "AttributeError" in (result.error or "")
+
+
+def test_preloaded_dunder_access_is_still_rejected() -> None:
+    result = run_python("answer = Fraction.__mro__", SETTINGS)
+    assert result.status is ExecutionStatus.REJECTED
+
+
+@pytest.mark.parametrize("name", ["Fraction", "Decimal", "ROUND_HALF_UP"])
+def test_preloading_follows_allowed_modules(name: str) -> None:
+    result = run_python(f"answer = {name}", replace(SETTINGS, allowed_modules=("math",)))
+    assert result.status is ExecutionStatus.ERROR
+    assert f"NameError: name '{name}' is not defined" in (result.error or "")
+
+
+def test_sandbox_error_includes_traceback_of_model_code() -> None:
+    code = "def part(n):\n    return n // zero\n\nanswer = part(12)"
+    result = run_python(code, SETTINGS)
+    assert result.status is ExecutionStatus.ERROR
+    error = result.error or ""
+    assert error.startswith("Traceback (most recent call last):")
+    assert 'File "<code>", line 4, in <module>\n    answer = part(12)' in error
+    assert 'File "<code>", line 2, in part\n    return n // zero' in error
+    assert error.endswith("NameError: name 'zero' is not defined")
+    assert "sandbox_runner" not in error
+
+
+def test_long_traceback_keeps_the_exception_line() -> None:
+    padding = " + 0" * 100
+    code = "\n".join(
+        [
+            "def a():",
+            f"    return b(){padding}",
+            "def b():",
+            f"    return c(){padding}",
+            "def c():",
+            f"    return 1 / 0{padding}",
+            f"answer = a(){padding}",
+        ]
+    )
+    result = run_python(code, SETTINGS)
+    assert result.status is ExecutionStatus.ERROR
+    assert (result.error or "").endswith("ZeroDivisionError: division by zero")
+
+
 def test_output_is_truncated() -> None:
     result = run_python("print('1' * 10000)", replace(SETTINGS, max_output_chars=50))
     assert result.raw_output is not None

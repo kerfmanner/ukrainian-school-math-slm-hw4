@@ -25,6 +25,7 @@ from math_solver.logging_utils import configure_logging
 from math_solver.prompts import PromptError, load_prompt
 from math_solver.run_records import RunRecordError
 from math_solver.split import SplitError
+from math_solver.tool_retry import build_tool_retry_policy
 
 DEFAULT_CONFIG_PATH = Path("configs/base.yaml")
 
@@ -46,6 +47,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--num-samples", type=int, default=None)
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--retry-on-sandbox-error",
+        action="store_true",
+        help="Tool-use prompts only: on a sandbox exception, feed the traceback back once and keep the retried answer",
+    )
     parser.add_argument("--run-tag", default=None)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--log-level", default="INFO")
@@ -56,6 +62,7 @@ def run(config: ProjectConfig, args: argparse.Namespace) -> RunSummary:
     model_key, model_id = resolve_model(config.models, args.model)
     prompt_name = args.prompt or config.prompts.default
     template = load_prompt(config.prompts.directory, prompt_name)
+    tool_retry = build_tool_retry_policy(template, config.sandbox) if args.retry_on_sandbox_error else None
     seed = config.seed if args.seed is None else args.seed
     settings = RunSettings(
         split=args.split,
@@ -81,7 +88,14 @@ def run(config: ProjectConfig, args: argparse.Namespace) -> RunSummary:
         adapter_path=args.adapter_path,
         tag=args.run_tag,
     )
-    logger.info("model=%s prompt=%s split=%s sampling=%s", model_id, prompt_name, args.split, settings.sampling)
+    logger.info(
+        "model=%s prompt=%s split=%s sampling=%s retry_on_sandbox_error=%s",
+        model_id,
+        prompt_name,
+        args.split,
+        settings.sampling,
+        tool_retry is not None,
+    )
     backend = create_backend(
         args.backend or config.inference.backend,
         model_id=model_id,
@@ -89,7 +103,7 @@ def run(config: ProjectConfig, args: argparse.Namespace) -> RunSummary:
         precision=Precision(args.precision or config.inference.precision),
     )
     logger.info("backend=%s", backend.info)
-    return run_generation(problems, messages, backend, settings, output)
+    return run_generation(problems, messages, backend, settings, output, tool_retry)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -117,6 +131,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary.generated,
     )
     logger.info("%s", summary.health.format())
+    if summary.tool_retry_statuses is not None:
+        retried = sum(summary.tool_retry_statuses.values())
+        logger.info("tool retries: retried=%d retry_statuses=%s", retried, summary.tool_retry_statuses)
     if summary.health.garbage_completions:
         logger.warning("Found %d garbage completions; inspect them before scoring", summary.health.garbage_completions)
     return 0

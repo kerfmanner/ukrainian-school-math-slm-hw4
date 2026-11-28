@@ -141,6 +141,27 @@ def test_tool_use_prompt_renders_result_message() -> None:
     assert template.answer_marker in message
 
 
+def test_tool_use_prompt_renders_error_message() -> None:
+    template = load_prompt(PROMPTS_DIR, "tool_use_python")
+    error = "Traceback (most recent call last):\nNameError: name 'x' is not defined"
+    message = template.render_tool_error(error)
+    assert error in message
+    assert message.rstrip().endswith(f"{template.answer_marker} <число>")
+
+
+def test_tool_error_requires_error_message() -> None:
+    with pytest.raises(PromptError, match="error_message"):
+        load_prompt(PROMPTS_DIR, "baseline_cot").render_tool_error("NameError")
+
+
+def test_tool_use_prompt_is_single_turn_with_preloaded_names_and_fraction_rule() -> None:
+    user = load_prompt(PROMPTS_DIR, "tool_use_python").user
+    assert "отримаєш результат" not in user
+    assert "уже підключені" in user
+    assert "Fraction(287, 10)" in user and "466.1 / 100" in user
+    assert "неповної частки, остачі або виділення цілої частини дробу" in user
+
+
 def test_tool_result_requires_tool_section() -> None:
     with pytest.raises(PromptError, match="tool_use"):
         load_prompt(PROMPTS_DIR, "baseline_cot").render_tool_result("1")
@@ -186,6 +207,14 @@ def test_placeholders_tolerate_spaces() -> None:
         ({"extra": 1}, "unknown keys"),
         ({"self_consistency": {"num_samples": 1, "temperature": 0.7, "aggregation": "majority_vote"}}, "num_samples"),
         ({"tool_use": {"language": "python", "result_message": "без результату"}}, "result"),
+        (
+            {"tool_use": {"language": "python", "result_message": "{{result}}", "error_message": "без помилки"}},
+            "error_message",
+        ),
+        (
+            {"tool_use": {"language": "python", "result_message": "{{result}}", "error_message": "{{error}} {{answer}}"}},
+            "unknown placeholders",
+        ),
         ({"max_new_tokens": 0}, "max_new_tokens"),
         (
             {"few_shot": {"num_examples": 1, "same_skill": True, "example": "{{answer}}"}},

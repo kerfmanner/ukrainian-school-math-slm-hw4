@@ -7,6 +7,7 @@ import io
 import json
 import math
 import sys
+import traceback
 import types
 from decimal import Decimal
 from fractions import Fraction
@@ -50,6 +51,15 @@ SAFE_BUILTIN_NAMES: tuple[str, ...] = (
     "ValueError",
     "ZeroDivisionError",
 )
+PRELOADED_NAMES: dict[str, tuple[str, str | None]] = {
+    "math": ("math", None),
+    "Fraction": ("fractions", "Fraction"),
+    "Decimal": ("decimal", "Decimal"),
+    "ROUND_HALF_UP": ("decimal", "ROUND_HALF_UP"),
+}
+CODE_FILENAME = "<code>"
+MAX_TRACEBACK_FRAMES = 3
+MAX_SOURCE_LINE_CHARS = 120
 FLOAT_SIGNIFICANT_DIGITS = 15
 BYTES_PER_MEGABYTE = 1024 * 1024
 
@@ -61,12 +71,17 @@ def main() -> int:
     output_limit = settings["max_output_chars"]
     buffer = io.StringIO()
     try:
-        namespace = {"__builtins__": _safe_builtins(settings["allowed_modules"]), "__name__": "__sandbox__"}
+        modules = _allowed_namespaces(settings["allowed_modules"])
+        namespace = {
+            "__builtins__": _safe_builtins(modules),
+            "__name__": "__sandbox__",
+            **_preloaded_names(modules),
+        }
         with contextlib.redirect_stdout(buffer):
-            exec(compile(code, "<model>", "exec"), namespace)
+            exec(compile(code, CODE_FILENAME, "exec"), namespace)
         payload = {"ok": True, "answer": _format_value(namespace.get("answer")), "stdout": buffer.getvalue()}
     except BaseException as error:
-        payload = {"ok": False, "error": f"{type(error).__name__}: {error}", "stdout": buffer.getvalue()}
+        payload = {"ok": False, "error": _format_error(error, code), "stdout": buffer.getvalue()}
     payload = {key: value[:output_limit] if isinstance(value, str) else value for key, value in payload.items()}
     sys.stdout.write(json.dumps(payload, ensure_ascii=True))
     return 0
@@ -81,9 +96,39 @@ def _apply_limits(memory_limit_mb: int, cpu_seconds: int) -> None:
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
 
 
-def _safe_builtins(allowed_modules: list[str]) -> dict[str, Any]:
-    modules = {name: _public_namespace(importlib.import_module(name)) for name in allowed_modules}
+def _allowed_namespaces(allowed_modules: list[str]) -> dict[str, types.SimpleNamespace]:
+    return {name: _public_namespace(importlib.import_module(name)) for name in allowed_modules}
 
+
+def _preloaded_names(modules: dict[str, types.SimpleNamespace]) -> dict[str, Any]:
+    preloaded: dict[str, Any] = {}
+    for name, (module_name, attribute) in PRELOADED_NAMES.items():
+        module = modules.get(module_name)
+        if module is not None:
+            preloaded[name] = module if attribute is None else getattr(module, attribute)
+    return preloaded
+
+
+def _format_error(error: BaseException, code: str) -> str:
+    source_lines = code.splitlines()
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename == CODE_FILENAME]
+    rendered = [_render_frame(frame, source_lines) for frame in frames[-MAX_TRACEBACK_FRAMES:]]
+    summary = f"{type(error).__name__}: {error}"
+    if not rendered:
+        return summary
+    return "\n".join(["Traceback (most recent call last):", *rendered, summary])
+
+
+def _render_frame(frame: traceback.FrameSummary, source_lines: list[str]) -> str:
+    lineno = frame.lineno or 0
+    location = f'  File "{CODE_FILENAME}", line {lineno}, in {frame.name}'
+    if not 0 < lineno <= len(source_lines):
+        return location
+    source = source_lines[lineno - 1].strip()[:MAX_SOURCE_LINE_CHARS]
+    return f"{location}\n    {source}" if source else location
+
+
+def _safe_builtins(modules: dict[str, types.SimpleNamespace]) -> dict[str, Any]:
     def restricted_import(
         name: str,
         globals: Any = None,

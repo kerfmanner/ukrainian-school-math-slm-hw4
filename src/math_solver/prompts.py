@@ -16,6 +16,7 @@ SOLUTION_SOURCES = frozenset({"worked", "steps"})
 SOLUTION_PLACEHOLDER = "solution"
 STEPS_SOURCE = "steps"
 TOOL_RESULT_PLACEHOLDER = "result"
+TOOL_ERROR_PLACEHOLDER = "error"
 EXAMPLES_PLACEHOLDER = "examples"
 INLINE_LAYOUT = "inline"
 CHAT_LAYOUT = "chat"
@@ -86,10 +87,17 @@ class SelfConsistencySpec:
 class ToolUseSpec:
     language: str
     result_message: str
+    error_message: str | None = None
 
     def __post_init__(self) -> None:
         if TOOL_RESULT_PLACEHOLDER not in placeholders(self.result_message):
             raise ConfigError("tool_use.result_message must contain the {{result}} placeholder")
+        if self.error_message is not None:
+            found = _require_placeholders_within(
+                self.error_message, frozenset({TOOL_ERROR_PLACEHOLDER}), "tool_use.error_message"
+            )
+            if TOOL_ERROR_PLACEHOLDER not in found:
+                raise ConfigError("tool_use.error_message must contain the {{error}} placeholder")
 
 
 @dataclass(frozen=True)
@@ -161,6 +169,11 @@ class PromptTemplate:
         if self.tool_use is None:
             raise PromptError(f"Prompt '{self.name}' has no tool_use section")
         return substitute(self.tool_use.result_message, {TOOL_RESULT_PLACEHOLDER: result}).strip()
+
+    def render_tool_error(self, error: str) -> str:
+        if self.tool_use is None or self.tool_use.error_message is None:
+            raise PromptError(f"Prompt '{self.name}' has no tool_use.error_message for sandbox-error retries")
+        return substitute(self.tool_use.error_message, {TOOL_ERROR_PLACEHOLDER: error}).strip()
 
     def _render_inline_examples(self, examples: Sequence[Mapping[str, str]]) -> str:
         if self.few_shot is None:

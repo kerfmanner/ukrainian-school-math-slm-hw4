@@ -25,6 +25,7 @@ from math_solver.run_records import (
     CompletionStats,
     RunRecord,
     RunRecordError,
+    ToolRetry,
     append_records,
     make_signature,
     read_records,
@@ -33,6 +34,13 @@ from math_solver.run_records import (
 )
 from math_solver.split import apply_split, load_split
 from math_solver.structured import ConfigError
+from math_solver.tool_retry import (
+    MAX_TOOL_RETRIES,
+    RETRY_STATUSES,
+    ToolRetryPolicy,
+    retry_sandbox_errors,
+    retry_status_counts,
+)
 
 VAL_SPLIT = "val"
 TEST_SPLIT = "test"
@@ -84,6 +92,7 @@ class RunSummary:
     resumed: int
     generated: int
     health: HealthSummary
+    tool_retry_statuses: dict[str, int] | None = None
 
 
 def resolve_model(models: ModelsConfig, requested: str | None) -> tuple[str, str]:
@@ -183,9 +192,9 @@ def render_problem_messages(
     return template.render_messages(statement=problem.statement, skill_title=problem.skill_title, examples=examples)
 
 
-def generation_params(info: BackendInfo, settings: RunSettings) -> dict[str, Any]:
+def generation_params(info: BackendInfo, settings: RunSettings, *, tool_retry: bool = False) -> dict[str, Any]:
     sampling = settings.sampling
-    return {
+    params: dict[str, Any] = {
         "backend": info.backend,
         "model_id": info.model_id,
         "adapter_path": info.adapter_path,
@@ -203,6 +212,10 @@ def generation_params(info: BackendInfo, settings: RunSettings) -> dict[str, Any
         "seed": settings.seed,
         "batch_size": settings.batch_size,
     }
+    if tool_retry:
+        params["max_tool_retries"] = MAX_TOOL_RETRIES
+        params["tool_retry_on"] = sorted(status.value for status in RETRY_STATUSES)
+    return params
 
 
 def run_generation(
@@ -211,11 +224,12 @@ def run_generation(
     backend: GeneratorBackend,
     settings: RunSettings,
     output_path: Path,
+    tool_retry: ToolRetryPolicy | None = None,
 ) -> RunSummary:
     if not problems:
         raise ConfigError("No problems to run")
     prompts = {problem.id: backend.format_prompt(messages[problem.id]) for problem in problems}
-    params = generation_params(backend.info, settings)
+    params = generation_params(backend.info, settings, tool_retry=tool_retry is not None)
     expected = make_signature(settings.split, backend.info.model_id, settings.prompt_name, params)
     existing = _load_existing(output_path, expected, prompts)
     pending = [problem for problem in problems if problem.id not in existing]
@@ -228,19 +242,24 @@ def run_generation(
         settings.batch_size,
         settings.seed,
     )
-    generated = _generate_pending(pending, prompts, backend, settings, params, output_path, existing)
+    generated = _generate_pending(
+        pending, prompts, messages, backend, settings, params, output_path, existing, tool_retry
+    )
     health = summarize_health(existing[problem.id].health_checks() for problem in problems)
-    return RunSummary(output_path, len(problems), len(problems) - len(pending), generated, health)
+    retry_statuses = None if tool_retry is None else retry_status_counts(existing[problem.id] for problem in problems)
+    return RunSummary(output_path, len(problems), len(problems) - len(pending), generated, health, retry_statuses)
 
 
 def _generate_pending(
     pending: Sequence[Problem],
     prompts: Mapping[str, str],
+    messages: Mapping[str, Sequence[ChatMessage]],
     backend: GeneratorBackend,
     settings: RunSettings,
     params: Mapping[str, Any],
     output_path: Path,
     completed: dict[str, RunRecord],
+    tool_retry: ToolRetryPolicy | None,
 ) -> int:
     batches = [pending[start : start + settings.batch_size] for start in range(0, len(pending), settings.batch_size)]
     for index, batch in enumerate(batches, start=1):
@@ -248,9 +267,23 @@ def _generate_pending(
         batch_seed = derive_batch_seed(settings.seed, ids)
         outputs = backend.generate([prompts[row_id] for row_id in ids], settings.sampling, batch_seed)
         _require_shape(outputs, len(batch), settings.sampling.num_samples)
+        retries: list[list[ToolRetry | None]] | None = None
+        if tool_retry is not None:
+            retried = retry_sandbox_errors(
+                ids, messages, outputs, backend, settings.sampling, batch_seed, settings.batch_size, tool_retry
+            )
+            outputs, retries = retried.generations, retried.retries
+        batch_params = {**params, "batch_seed": batch_seed}
         records = [
-            _to_record(problem, prompts[problem.id], generations, settings, {**params, "batch_seed": batch_seed})
-            for problem, generations in zip(batch, outputs)
+            _to_record(
+                problem,
+                prompts[problem.id],
+                generations,
+                settings,
+                batch_params,
+                None if retries is None else retries[position],
+            )
+            for position, (problem, generations) in enumerate(zip(batch, outputs))
         ]
         if index == 1:
             _abort_if_all_garbage(records)
@@ -282,6 +315,7 @@ def _to_record(
     generations: Sequence[Generation],
     settings: RunSettings,
     params: Mapping[str, Any],
+    tool_retries: Sequence[ToolRetry | None] | None = None,
 ) -> RunRecord:
     return RunRecord(
         id=problem.id,
@@ -293,6 +327,7 @@ def _to_record(
         completions=tuple(generation.text for generation in generations),
         completion_stats=tuple(CompletionStats.from_generation(generation) for generation in generations),
         generation_params=dict(params),
+        tool_retries=None if tool_retries is None else tuple(tool_retries),
     )
 
 

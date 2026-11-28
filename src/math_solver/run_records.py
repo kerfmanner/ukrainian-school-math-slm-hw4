@@ -24,6 +24,8 @@ SIGNATURE_PARAM_KEYS: tuple[str, ...] = (
     "top_k",
     "num_samples",
     "seed",
+    "max_tool_retries",
+    "tool_retry_on",
 )
 SIGNATURE_RECORD_KEYS: tuple[str, ...] = ("split", "model_id", "prompt_name")
 NEWLINE = b"\n"
@@ -52,6 +54,26 @@ class CompletionStats:
 
 
 @dataclass(frozen=True)
+class ToolRetry:
+    first_status: str
+    error: str
+    feedback: str
+    first_completion: str
+    first_stats: CompletionStats
+    retry_status: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "first_status": self.first_status,
+            "error": self.error,
+            "feedback": self.feedback,
+            "first_completion": self.first_completion,
+            "first_stats": self.first_stats.to_json(),
+            "retry_status": self.retry_status,
+        }
+
+
+@dataclass(frozen=True)
 class RunRecord:
     id: str
     skill: str
@@ -62,15 +84,18 @@ class RunRecord:
     completions: tuple[str, ...]
     completion_stats: tuple[CompletionStats, ...]
     generation_params: Mapping[str, Any]
+    tool_retries: tuple[ToolRetry | None, ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.completions:
             raise RunRecordError(f"Record '{self.id}' has no completions")
         if len(self.completions) != len(self.completion_stats):
             raise RunRecordError(f"Record '{self.id}' has mismatched completions and completion_stats")
+        if self.tool_retries is not None and len(self.tool_retries) != len(self.completions):
+            raise RunRecordError(f"Record '{self.id}' has mismatched completions and tool_retries")
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "skill": self.skill,
             "split": self.split,
@@ -81,6 +106,9 @@ class RunRecord:
             "completion_stats": [stats.to_json() for stats in self.completion_stats],
             "generation_params": dict(self.generation_params),
         }
+        if self.tool_retries is not None:
+            payload["tool_retries"] = [None if retry is None else retry.to_json() for retry in self.tool_retries]
+        return payload
 
     def health_checks(self) -> list[CompletionCheck]:
         return [
@@ -169,6 +197,7 @@ def _parse_line(line: bytes, location: str) -> RunRecord:
             completions=tuple(str(text) for text in payload["completions"]),
             completion_stats=tuple(_parse_stats(item) for item in payload["completion_stats"]),
             generation_params=dict(payload["generation_params"]),
+            tool_retries=_parse_tool_retries(payload.get("tool_retries")),
         )
     except (KeyError, TypeError, ValueError) as error:
         raise RunRecordError(f"{location}: malformed record: {error}") from error
@@ -179,4 +208,21 @@ def _parse_stats(item: Mapping[str, Any]) -> CompletionStats:
         num_tokens=int(item["num_tokens"]),
         finish_reason=FinishReason(item["finish_reason"]),
         invalid_tokens=int(item.get("invalid_tokens", 0)),
+    )
+
+
+def _parse_tool_retries(items: Sequence[Mapping[str, Any] | None] | None) -> tuple[ToolRetry | None, ...] | None:
+    if items is None:
+        return None
+    return tuple(None if item is None else _parse_tool_retry(item) for item in items)
+
+
+def _parse_tool_retry(item: Mapping[str, Any]) -> ToolRetry:
+    return ToolRetry(
+        first_status=str(item["first_status"]),
+        error=str(item["error"]),
+        feedback=str(item["feedback"]),
+        first_completion=str(item["first_completion"]),
+        first_stats=_parse_stats(item["first_stats"]),
+        retry_status=str(item["retry_status"]),
     )
