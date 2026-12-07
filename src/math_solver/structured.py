@@ -67,7 +67,7 @@ def coerce_value(target: Any, value: Any, location: str) -> Any:
     if origin is dict:
         return _coerce_string_mapping(value, location)
     if origin is tuple:
-        return _coerce_string_tuple(value, location)
+        return _coerce_tuple(target, value, location)
     raise ConfigError(f"Unsupported type at '{location}': {target}")
 
 
@@ -86,6 +86,15 @@ def _coerce_string_mapping(value: Any, location: str) -> dict[str, str]:
     if not all(isinstance(key, str) and isinstance(item, str) for key, item in value.items()):
         raise ConfigError(f"'{location}' must map strings to strings")
     return dict(value)
+
+
+def _coerce_tuple(target: Any, value: Any, location: str) -> tuple[Any, ...]:
+    item_type = get_args(target)[0]
+    if item_type is str:
+        return _coerce_string_tuple(value, location)
+    if not isinstance(value, list):
+        raise ConfigError(f"'{location}' must be a list")
+    return tuple(coerce_value(item_type, item, f"{location}[{index}]") for index, item in enumerate(value))
 
 
 def _coerce_string_tuple(value: Any, location: str) -> tuple[str, ...]:

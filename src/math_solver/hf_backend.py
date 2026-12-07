@@ -10,6 +10,7 @@ import transformers
 from packaging.version import Version
 from transformers import AutoConfig, AutoTokenizer, BitsAndBytesConfig
 
+from math_solver.chat_format import END_OF_TURN_TOKEN, PROMPT_TOKENIZE_KWARGS, render_generation_prompt
 from math_solver.generation import (
     NOT_APPLICABLE,
     BackendInfo,
@@ -23,7 +24,6 @@ from math_solver.generation import (
 from math_solver.prompts import ChatMessage
 
 BACKEND_NAME = "hf"
-END_OF_TURN_TOKEN = "<end_of_turn>"
 BF16_MIN_COMPUTE_CAPABILITY = 8
 GPU_INDEX = 0
 NF4_QUANTIZATION = "bnb-nf4-double-quant"
@@ -49,8 +49,8 @@ class HFBackend:
         cuda_available = torch.cuda.is_available()
         bf16_supported = cuda_available and native_bf16_supported()
         self._precision = resolve_precision(precision, cuda_available=cuda_available, bf16_supported=bf16_supported)
-        self._tokenizer = _load_tokenizer(model_id)
-        self._model = _load_model(model_id, self._precision)
+        self._tokenizer = load_tokenizer(model_id)
+        self._model = load_model(model_id, self._precision)
         if adapter_path is not None:
             self._model = _attach_adapter(self._model, adapter_path)
         self._model.eval()
@@ -80,11 +80,11 @@ class HFBackend:
         return self._info
 
     def format_prompt(self, messages: Sequence[ChatMessage]) -> str:
-        return self._tokenizer.apply_chat_template(list(messages), tokenize=False, add_generation_prompt=True)
+        return render_generation_prompt(self._tokenizer, messages)
 
     def generate(self, prompts: Sequence[str], sampling: SamplingConfig, seed: int) -> list[list[Generation]]:
         transformers.set_seed(seed)
-        encoded = self._tokenizer(list(prompts), return_tensors="pt", padding=True, add_special_tokens=False)
+        encoded = self._tokenizer(list(prompts), return_tensors="pt", padding=True, **PROMPT_TOKENIZE_KWARGS)
         encoded = encoded.to(self._model.device)
         with torch.inference_mode():
             output = self._model.generate(**encoded, **self._generation_kwargs(sampling))
@@ -118,7 +118,7 @@ class HFBackend:
         )
 
 
-def _load_tokenizer(model_id: str) -> Any:
+def load_tokenizer(model_id: str) -> Any:
     tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
     if tokenizer.chat_template is None:
         raise GenerationError(f"Tokenizer for {model_id} has no chat template")
@@ -127,7 +127,7 @@ def _load_tokenizer(model_id: str) -> Any:
     return tokenizer
 
 
-def _load_model(model_id: str, precision: Precision) -> Any:
+def load_model(model_id: str, precision: Precision) -> Any:
     model_class = _model_class(model_id)
     dtype_kwarg = "dtype" if Version(transformers.__version__) >= DTYPE_KWARG_RENAME_VERSION else "torch_dtype"
     kwargs: dict[str, Any] = {"device_map": {"": GPU_INDEX}}

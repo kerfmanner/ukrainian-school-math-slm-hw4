@@ -42,9 +42,11 @@ from math_solver.tool_retry import (
     retry_status_counts,
 )
 
+TRAIN_SPLIT = "train"
 VAL_SPLIT = "val"
 TEST_SPLIT = "test"
 SPLITS: tuple[str, ...] = (VAL_SPLIT, TEST_SPLIT)
+GENERATION_SPLITS: tuple[str, ...] = (TRAIN_SPLIT, *SPLITS)
 PROBLEM_COLUMNS: tuple[str, ...] = ("id", "skill", "skill_title", "statement")
 RUNS_SUBDIR = "runs"
 RUN_FILE_SUFFIX = ".jsonl"
@@ -79,8 +81,8 @@ class RunSettings:
     seed: int
 
     def __post_init__(self) -> None:
-        if self.split not in SPLITS:
-            raise ConfigError(f"split must be one of {list(SPLITS)}, got '{self.split}'")
+        if self.split not in GENERATION_SPLITS:
+            raise ConfigError(f"split must be one of {list(GENERATION_SPLITS)}, got '{self.split}'")
         if self.batch_size < 1:
             raise ConfigError(f"batch_size must be >= 1, got {self.batch_size}")
 

@@ -1,0 +1,30 @@
+run_name: mamaylm-tool-sft-v1
+model: mamaylm_gemma3_4b_it
+prompt: tool_use_python
+data: outputs/sft/mamaylm_tool_use_v1/train.jsonl
+output_dir: outputs/adapters
+precision: 4bit-fp32
+seed: 42
+max_seq_len: 1024
+gradient_checkpointing: true
+logging_steps: 10
+save_steps: 25
+save_total_limit: 2
+sanity_prompts: 2
+sanity_max_new_tokens: 256
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: '^(?!.*vision_tower).*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$'
+
+optimizer:
+  learning_rate: 0.00015
+  lr_scheduler: cosine
+  warmup_ratio: 0.03
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  epochs: 3
+  per_device_batch_size: 2
+  gradient_accumulation_steps: 8

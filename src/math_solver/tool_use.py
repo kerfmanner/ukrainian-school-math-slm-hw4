@@ -95,14 +95,19 @@ class ToolExecutionResult:
     error: str | None = None
 
 
-def extract_python_code(completion: str) -> str | None:
+def find_code_block(completion: str) -> re.Match[str] | None:
     blocks = list(CODE_BLOCK_PATTERN.finditer(completion))
     python_blocks = [block for block in blocks if block["language"].lower() in PYTHON_LANGUAGES]
     unlabeled_blocks = [block for block in blocks if not block["language"]]
     chosen = python_blocks or unlabeled_blocks
-    if not chosen:
+    return chosen[-1] if chosen else None
+
+
+def extract_python_code(completion: str) -> str | None:
+    block = find_code_block(completion)
+    if block is None:
         return None
-    code = chosen[-1]["code"].strip()
+    code = block["code"].strip()
     return code or None
 
 

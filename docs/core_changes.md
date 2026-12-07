@@ -101,3 +101,57 @@
   - `tests/test_tool_retry.py`: runtime-error, `SyntaxError`, blocked-import and `no_output` retries; timeout not retried; per-sample retries within batch size; resume check; first-attempt restore equal to a run without the flag (both the helper and `score_run.py --first-attempt`); CLI flag checks.
   - `tests/test_scoring.py`: failed samples ignored, sandbox answer beats a text majority, text fallback when no sandbox answer is valid, deterministic tie by first sample, normalization before voting.
 - Re-scoring all existing run files changes only `gemma3_4b_it__tool_use_python__val__full`: 272 → 274 correct (88.9% → 89.5%). That change comes from the pre-loaded names, since sandbox errors drop from 15 to 1. All other runs score exactly as before.
+
+## Verified SFT data and QLoRA training (2026-11-28)
+
+**Problem.** In `mamaylm_gemma3_4b_it__tool_use_python__val__full_v2_retry1` (94.1%), 14 of the 18 errors are in N-ROUND, F-REDUCE, F-MIXED and U-MASS, plus 2 in N-GCD and 1 in D-MUL10. Every one of them is code that ran fine but computed the wrong quantity, so these skills are left to fine-tuning instead of more prompt rules. In the 1,220 train-split rows, all six skills have `hints`; only F-MIXED has non-empty `steps`.
+
+**Changes.**
+- `scripts/build_sft_data.py` with `configs/sft_data.yaml` (logic in `src/math_solver/sft_data.py` and `src/math_solver/sft_filters.py`):
+  - Uses train-split rows only. Shared ids or (case/space-normalized) statements with the validation split raise an error, both when the rows are loaded and again on the exported file.
+  - Runs the configured passes in order. Each pass only gets rows that are still below their target: 1 verified trace for strong skills, 3 distinct traces for weak skills. Defaults: `self_greedy` (all rows), `self_sampled` (weak rows, 3 samples at T=0.7), `hints` (3 samples, with the row's `hints`/`steps` and the N-ROUND half-up guidance from `prompts/hints/tool_use_python_hints.yaml` appended to the user message), following STaR rationalization (https://arxiv.org/abs/2203.14465).
+  - Each pass is a normal resumable run file (`outputs/sft/<name>/<pass>.jsonl`, split `train`) written through `run_generation`, so a disconnect loses at most one batch. `--export-only` re-filters and re-exports finished pass files without loading a model. `--rows-per-skill N` limits the build for smoke runs.
+  - A sample is kept only if every check passes, in this order:
+    - not truncated and not garbage;
+    - sandbox status `ok`, and an exact match with gold via the same `solve_with_tool` and `is_exact_match` as `score_run.py`;
+    - not a literal answer: code with no computation is rejected, and code whose only operation is `Fraction(a, b)` must use numbers from the statement;
+    - for N-ROUND: no `round`, `floor`, `ceil` or `trunc`, no Decimal rounding without `ROUND_HALF_UP`, and no `//`/`int()` truncation without a half-up step;
+    - no leak phrase (`підказ`, `вчител`, `учител`, ...);
+    - no `Відповідь:` before the executed code block.
+  - Accepted completions are cut after the executed code block and get a new final line, `Відповідь: <verified sandbox answer>`.
+  - Export (`outputs/sft/<name>/train.jsonl`): every message list is the plain `tool_use_python` prompt, never the hinted one. Strong skills get 1 trace per solved row; weak skills get up to 3 distinct traces, and a row with only 1 is duplicated to 2 copies. The order is shuffled with the config seed. `summary.json` and the log hold per-pass and per-skill tables (pass rate, coverage before and after the hint pass, distinct traces, exported count, rejection reasons), and they list weak skills below `coverage_threshold` (0.9) as Qwen3 fallback candidates.
+- `scripts/train_qlora.py` with `configs/qlora.yaml` (torch-free logic in `src/math_solver/sft_encode.py` and `src/math_solver/qlora_config.py`, GPU code in `src/math_solver/qlora_trainer.py`):
+  - Checks that every example's prompt messages equal the current `tool_use_python` rendering, and repeats the validation-overlap check.
+  - Labels mask everything up to and including `<start_of_turn>model\n`. The prompt ids are exactly what `HFBackend` feeds at inference (same `render_generation_prompt` and `PROMPT_TOKENIZE_KWARGS`). Only the reply and its `<end_of_turn>` token are trained. Examples longer than `max_seq_len` are dropped and counted.
+  - Training setup: 4-bit NF4 with fp32 compute (`prepare_model_for_kbit_training`), LoRA r=16/alpha=32/dropout=0.05 on q/k/v/o/gate/up/down projections outside the vision tower, cosine LR 1.5e-4 with 3% warmup, effective batch 16, 3 epochs, gradient checkpointing, seed 42.
+  - Saves an adapter after every epoch (`outputs/adapters/<run>/<run>-epoch<N>`, with `training_meta.json`) and a resumable Trainer checkpoint every `save_steps`. A non-finite loss aborts the run, and a short greedy generation after training fails the run if every completion is garbage.
+  - `--dry-run` stops before loading the model. `--tokenizer mock` (dry-run only) uses `MockChatTokenizer`, a character-level Gemma-format tokenizer, for CPU tests.
+- Core:
+  - New `src/math_solver/chat_format.py`, now used by `HFBackend.format_prompt`/`generate`, so training and inference share one prompt-rendering path.
+  - `hf_backend.load_model`/`load_tokenizer` are public.
+  - `tool_use.find_code_block` returns the block that `extract_python_code` executes.
+  - `RunSettings` accepts the `train` split (the `run_inference.py --split` choices are unchanged).
+  - `structured.build_dataclass` supports `tuple[<dataclass>, ...]` fields.
+- `notebooks/colab.ipynb` gains sections 10 (SFT data), 11 (dry run, then training) and 12 (val runs for each epoch adapter, plus per-skill deltas against the base run).
+
+**Verification.**
+- Tests (524 pass):
+  - `tests/test_sft_filters.py`: literal and rounding cases, leak phrases, canonicalization.
+  - `tests/test_sft_data.py`:
+    - config and hint prompt loading;
+    - every rejection reason;
+    - an end-to-end mock build: per-pass rows 9/6/6, balancing, plain prompts in the export, canonical answer lines;
+    - resume with zero generations, `--export-only`;
+    - validation-overlap errors, and Ukrainian inflections of the leak stems.
+  - `tests/test_sft_encode.py`:
+    - masked prompt ids equal the inference prompt ids, and labels start at the reply and end at `<end_of_turn>`;
+    - `HFBackend` uses the shared helpers;
+    - template rewrites, prompt drift and validation rows are rejected;
+    - padding;
+    - the requested QLoRA defaults;
+    - a `train_qlora.py --dry-run` CLI run.
+- CPU mock smoke on the real train rows (2 per skill):
+  - The default mock model gets every sample rejected as `wrong_answer`, and the build stops with "No verified completions".
+  - A gold-aware mock model gives 80 examples, with every weak skill at 3 traces (N-ROUND at 2: its self coverage is 0.0 because all `round()` traces are rejected, and it is 1.0 after hints).
+  - That run caught that the stem `підказк` misses the locative `підказці`, so the stem is now `підказ`.
+  - `train_qlora.py --dry-run --tokenizer mock` on that export: 80 examples, labels start right after `<start_of_turn>model\n`.

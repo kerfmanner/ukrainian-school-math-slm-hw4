@@ -1,0 +1,38 @@
+name: mamaylm_tool_use_v1
+model: mamaylm_gemma3_4b_it
+prompt: tool_use_python
+hint_prompt: prompts/hints/tool_use_python_hints.yaml
+output_dir: outputs/sft
+weak_skills: [N-ROUND, F-REDUCE, F-MIXED, U-MASS, N-GCD, D-MUL10]
+max_new_tokens: 512
+seed: 42
+coverage_threshold: 0.9
+
+passes:
+  - name: self_greedy
+    use_hints: false
+    scope: all
+    num_samples: 1
+    temperature: 0.0
+    batch_size: 8
+  - name: self_sampled
+    use_hints: false
+    scope: weak
+    num_samples: 3
+    temperature: 0.7
+    batch_size: 4
+  - name: hints
+    use_hints: true
+    scope: all
+    num_samples: 3
+    temperature: 0.7
+    batch_size: 4
+
+balance:
+  strong_per_row: 1
+  weak_max_distinct: 3
+  weak_min_copies: 2
+
+filters:
+  leak_phrases: ["підказ", "вчител", "учител", "проміжні значення", "проміжних значень", "hint"]
+  half_up_skills: [N-ROUND]
