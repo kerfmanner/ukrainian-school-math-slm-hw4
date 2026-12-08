@@ -155,3 +155,44 @@
   - A gold-aware mock model gives 80 examples, with every weak skill at 3 traces (N-ROUND at 2: its self coverage is 0.0 because all `round()` traces are rejected, and it is 1.0 after hints).
   - That run caught that the stem `підказк` misses the locative `підказці`, so the stem is now `підказ`.
   - `train_qlora.py --dry-run --tokenizer mock` on that export: 80 examples, labels start right after `<start_of_turn>model\n`.
+
+## QLoRA results and section 12 precision (2026-12-07)
+
+**SFT data** (`outputs/sft/mamaylm_tool_use_v1`, MamayLM on an L4 in bf16):
+
+| Pass | Rows | Samples | Accepted |
+|---|---|---|---|
+| `self_greedy` | 1220 | 1220 | 898 |
+| `self_sampled` | 254 | 762 | 298 |
+| `hints` | 412 | 1236 | 551 |
+
+- Exported 1,405 examples.
+- Four weak skills stayed below the 0.9 coverage threshold after the hint pass: F-MIXED 0.556, F-REDUCE 0.622, N-ROUND 0.729 and U-MASS 0.889.
+- The adapter was trained without the Qwen3 fallback, so validation could show first whether the missing coverage hurts.
+- The most common rejections were `wrong_answer` 657, `sandbox_no_code` 333 and `literal_answer` 250. In the hint pass, 286 of 1,236 samples had no code block, mostly U-MASS (73/129) and U-LEN (43/69).
+
+**Validation** (`tool_use_python`, `--retry-on-sandbox-error`, tag `full_v2_retry1`), correct out of 306:
+
+| Run | All | 6 weak skills (63 rows) | Other 23 skills |
+|---|---|---|---|
+| base | 288 | 46 | 242 |
+| `mamaylm-tool-sft-v1-epoch1` | 298 | 55 | 243 |
+| `mamaylm-tool-sft-v1-epoch2` | 298 | 55 | 243 |
+| `mamaylm-tool-sft-v1-epoch3` | **302** | 59 | 243 |
+
+- No epoch regressed any non-weak skill.
+- Epoch 3 changes against base: N-ROUND 7 → 12/12, F-MIXED 4 → 7/7, F-REDUCE 8 → 11/11, N-GCD 8 → 10/10, U-MASS 8 → 9/11, D-MUL10 11 → 10/12.
+- The 4 remaining epoch 3 errors are two rare subtypes:
+  - D-MUL10 integer ÷ 10ⁿ with a fraction gold (`207 : 10 → 207/10`, `138 : 10 → 69/5`). The model wrote `207 / 10` instead of `Fraction(207, 10)`. Only 4 of the 48 D-MUL10 train rows have a fraction gold, so fine-tuning weakened the prompt rule.
+  - U-MASS "X т Y ц → центнери" (`16 т 3 ц → 163`). The model multiplied by 100 instead of 10. There are 2 such train rows.
+
+**Kaggle test score:**
+
+| Submission | Score |
+|---|---|
+| `mamaylm_gemma3_4b_it__tool_use_python__test__lora-mamaylm-tool-sft-v1-epoch3__full_v2_retry1.csv` | **0.99157** |
+| `mamaylm_gemma3_4b_it__tool_use_python__test__full_v2_retry2.csv` (prompt + tool use, no LoRA) | 0.88295 |
+
+**Notebook section 12:**
+- `EVAL_PRECISION = "4bit-fp32"` is passed to `run_inference.py`. The base run was a T4 4-bit run, and the adapter is trained on the 4-bit model. Before this change, `auto` would have evaluated in bf16 on an L4 or A100.
+- The cell defines `SFT_CONFIG` and `QLORA_CONFIG` itself, so after a disconnect it needs only sections 1–6. Rerunning section 11 would resume from the last checkpoint and overwrite the final epoch adapter.
