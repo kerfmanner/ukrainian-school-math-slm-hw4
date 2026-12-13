@@ -1,0 +1,3 @@
+Gemma is provided under and subject to the Gemma Terms of Use found at gemma.ai/resources/terms
+
+This repository contains a LoRA adapter trained on top of INSAIT-Institute/MamayLM-Gemma-3-4B-IT-v1.0, a derivative of google/gemma-3-4b-it. The adapter weights are a modification made by the author of this repository.
